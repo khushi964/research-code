@@ -1,0 +1,856 @@
+"""
+Unified Simulation, Verification, and Figure Generation Pipeline
+for: Singularity-Free Fixed-Time Synchronization of 4D Hyperchaotic Lu Systems
+     via Backstepping-Augmented Lyapunov Control
+
+Requirements: numpy, scipy, matplotlib
+Outputs:
+  - figures/fig1_hyperchaos.pdf ... figures/fig10_chen_generality.pdf
+  - sim_results.tex (auto-imported by main.tex for 100% numerical consistency)
+"""
+
+import os
+import numpy as np
+from scipy.integrate import solve_ivp
+import matplotlib.pyplot as plt
+
+os.makedirs("figures", exist_ok=True)
+
+plt.rcParams.update({
+    "font.family": "serif",
+    "font.size": 10,
+    "axes.labelsize": 10,
+    "axes.titlesize": 10.5,
+    "legend.fontsize": 8.5,
+    "xtick.labelsize": 9,
+    "ytick.labelsize": 9,
+    "lines.linewidth": 1.6,
+    "axes.grid": True,
+    "grid.alpha": 0.3,
+    "savefig.bbox": "tight",
+    "savefig.dpi": 300,
+})
+
+# =============================================================================
+# 1. GLOBAL NOMINAL PARAMETERS & UNIFIED CONTROLLER CONFIGURATION
+# =============================================================================
+B_NOM = np.array([5.0, 35.0, 14.0, 3.0])
+X0_MASTER = np.array([1.0, 2.0, 3.0, 4.0])
+X0_SLAVE = np.array([2.0, -1.0, 4.0, 1.0])  # ||e(0)||_2 = sqrt(20) = 4.4721
+
+# Unified calibrated controller parameters used across all Sections 5.3 - 5.6
+CFG = {
+    "p": 1.2,
+    "q": 0.70,
+    "alpha": 5.0,
+    "beta": 5.0,
+    "c": np.array([2.0, 2.0, 2.0, 2.0]),
+    "delta": 1e-4,
+    "rtol": 1e-8,
+    "atol": 1e-10,
+    "T_sim": 10.0,
+    "tol_settle": 1e-3,
+}
+
+# Fairly matched adaptive benchmark parameters (Wang & Ai, 2022)
+ADAPT_CFG = {
+    "p": CFG["p"],
+    "q": CFG["q"],
+    "k1": CFG["alpha"],
+    "k2": CFG["beta"],
+    "c": CFG["c"].copy(),
+    "delta": CFG["delta"],
+    "gamma": np.array([2.0, 2.0, 2.0, 2.0]),
+    "b_hat0": np.array([3.0, 25.0, 10.0, 2.0]),
+    "b1_min": 0.5,
+}
+
+# =============================================================================
+# 2. MATHEMATICAL HELPERS
+# =============================================================================
+def sig(z, r):
+    return np.sign(z) * (np.abs(z) ** r)
+
+def psi_q(z, q, delta):
+    return (np.abs(z) ** q) * np.tanh(z / delta)
+
+def psi_q_prime(z, q, delta):
+    az = np.abs(z)
+    if az < 1e-15:
+        return 0.0
+    th = np.tanh(z / delta)
+    sech2 = 1.0 - th * th
+    return q * (az ** (q - 1.0)) * np.sign(z) * th + (1.0 / delta) * (az ** q) * sech2
+
+def sat_q(z, q, delta):
+    az = np.abs(z)
+    if az >= delta:
+        return np.sign(z) * (az ** q)
+    return (delta ** (q - 1.0)) * z
+
+def sat_q_prime(z, q, delta):
+    az = np.abs(z)
+    if az >= delta:
+        return q * (az ** (q - 1.0))
+    return delta ** (q - 1.0)
+
+def theoretical_bounds(p, q, alpha, beta, eps=0.01, eta=0.8):
+    t_max = (2.0 ** ((p - 1.0) / 2.0)) / (alpha * (p - 1.0)) + (
+        2.0 ** ((1.0 - q) / 2.0)
+    ) / (beta * (1.0 - q))
+    beta_tilde = beta * (1.0 - (q * eps) / (q + 1.0))
+    t_pfts = (2.0 ** ((p - 1.0) / 2.0)) / (eta * alpha * (p - 1.0)) + (
+        2.0 ** ((1.0 - q) / 2.0)
+    ) / (eta * beta_tilde * (1.0 - q))
+    return t_max, t_pfts
+
+def lu_rhs(x, b):
+    b1, b2, b3, b4 = b
+    return np.array([
+        -b1 * x[1],
+        b2 * (x[2] - x[1] + x[2] * x[3]),
+        -x[1] * x[3] + b3 * x[2] + x[0],
+        x[1] * x[2] - b4 * x[3],
+    ])
+
+def lu_jacobian(x, b):
+    b1, b2, b3, b4 = b
+    return np.array([
+        [0.0, -b1, 0.0, 0.0],
+        [0.0, -b2, b2 * (1.0 + x[3]), b2 * x[2]],
+        [1.0, -x[3], b3, -x[1]],
+        [0.0, x[2], x[1], -b4],
+    ])
+
+# =============================================================================
+# 3. WOLF QR LYAPUNOV SPECTRUM & ATTRACTOR VERIFICATION
+# =============================================================================
+def compute_lyapunov_spectrum(b=B_NOM, dt=0.05, t_trans=20.0, t_total=200.0):
+    sol_t = solve_ivp(
+        lambda t, x: lu_rhs(x, b),
+        (0.0, t_trans),
+        X0_MASTER,
+        method="RK45",
+        rtol=1e-9,
+        atol=1e-11,
+    )
+    x = sol_t.y[:, -1].copy()
+    Q = np.eye(4)
+    n_steps = int(t_total / dt)
+    le_sum = np.zeros(4)
+    t_hist = np.zeros(n_steps)
+    le_hist = np.zeros((n_steps, 4))
+    traj = np.zeros((n_steps, 4))
+
+    def aug_rhs(t, state):
+        xv = state[:4]
+        Phi = state[4:].reshape((4, 4))
+        dx = lu_rhs(xv, b)
+        dPhi = lu_jacobian(xv, b) @ Phi
+        return np.concatenate([dx, dPhi.ravel()])
+
+    for k in range(n_steps):
+        y0 = np.concatenate([x, Q.ravel()])
+        sol = solve_ivp(aug_rhs, (0.0, dt), y0, method="RK45", rtol=1e-8, atol=1e-10)
+        y_end = sol.y[:, -1]
+        x = y_end[:4]
+        Phi_end = y_end[4:].reshape((4, 4))
+        Q, R = np.linalg.qr(Phi_end)
+        diag_R = np.diag(R)
+        signs = np.sign(diag_R)
+        signs[signs == 0] = 1.0
+        Q = Q * signs
+        le_sum += np.log(np.abs(diag_R))
+        t_cur = (k + 1) * dt
+        t_hist[k] = t_cur
+        le_hist[k] = le_sum / t_cur
+        traj[k] = x
+
+    le_final = le_hist[-1]
+    idx = np.argsort(le_final)[::-1]
+    le_final = le_final[idx]
+    le_hist = le_hist[:, idx]
+    d_ky = 3.0 + (le_final[0] + le_final[1] + le_final[2]) / abs(le_final[3])
+    return t_hist, le_hist, le_final, d_ky, traj
+
+# =============================================================================
+# 4. DISTURBANCE PROFILES
+# =============================================================================
+def make_disturbance(mode="none", seed=42):
+    if mode == "none":
+        return lambda t: np.zeros(3), 0.0
+    if mode == "dc":
+        return lambda t: np.array([1.0, 1.0, 1.0]), 1.0
+    if mode == "harmonic":
+        return lambda t: np.array([2.0 * np.sin(3.0 * t)] * 3), 2.0
+    if mode == "stochastic":
+        # Smoothly interpolated bounded noise nu_i(t) in [-0.5, 0.5] so RK45 is deterministic
+        rng = np.random.default_rng(seed)
+        t_grid = np.linspace(0.0, 10.5, 2101)
+        nu_grid = rng.uniform(-0.5, 0.5, size=(3, len(t_grid)))
+
+        def d_fn(t):
+            nu = np.array([np.interp(t, t_grid, nu_grid[i]) for i in range(3)])
+            return 1.2 * np.sin(25.0 * t) + nu
+
+        return d_fn, 1.7
+    raise ValueError(f"Unknown disturbance mode: {mode}")
+
+# =============================================================================
+# 5. CONTROLLERS (PROPOSED, UNAUGMENTED, WANG & AI 2022)
+# =============================================================================
+def proposed_control(x_m, x_s, b_ctrl, p, q, alpha, beta, c, delta, kd, u_sat=None):
+    b1, b2, b3, b4 = b_ctrl
+    e = x_s - x_m
+    z1 = e[0]
+    alpha1 = (c[0] * z1 + alpha * sig(z1, p) + beta * psi_q(z1, q, delta)) / b1
+    z2 = e[1] - alpha1
+
+    alpha1_dot = -(
+        c[0] + alpha * p * (abs(z1) ** (p - 1.0)) + beta * psi_q_prime(z1, q, delta)
+    ) * e[1]
+
+    d34 = x_s[2] * x_s[3] - x_m[2] * x_m[3]
+    d24 = x_s[1] * x_s[3] - x_m[1] * x_m[3]
+    d23 = x_s[1] * x_s[2] - x_m[1] * x_m[2]
+
+    u1 = (
+        b1 * z1
+        - b2 * (e[2] - e[1])
+        - b2 * d34
+        + alpha1_dot
+        - c[1] * z2
+        - alpha * sig(z2, p)
+        - beta * sig(z2, q)
+        - kd[0] * np.tanh(z2 / delta)
+    )
+    u2 = (
+        d24
+        - b3 * e[2]
+        - e[0]
+        - c[2] * e[2]
+        - alpha * sig(e[2], p)
+        - beta * sig(e[2], q)
+        - kd[1] * np.tanh(e[2] / delta)
+    )
+    u3 = (
+        -d23
+        + b4 * e[3]
+        - c[3] * e[3]
+        - alpha * sig(e[3], p)
+        - beta * sig(e[3], q)
+        - kd[2] * np.tanh(e[3] / delta)
+    )
+    u = np.array([u1, u2, u3])
+    if u_sat is not None:
+        u = np.clip(u, -u_sat, u_sat)
+    return u
+
+def unaugmented_control(x_m, x_s, b_ctrl, p=1.5, q=0.5, alpha=1.0, beta=1.0, c=None):
+    if c is None:
+        c = np.array([1.0, 1.0, 1.0, 1.0])
+    b1, b2, b3, b4 = b_ctrl
+    e = x_s - x_m
+    d34 = x_s[2] * x_s[3] - x_m[2] * x_m[3]
+    d24 = x_s[1] * x_s[3] - x_m[1] * x_m[3]
+    d23 = x_s[1] * x_s[2] - x_m[1] * x_m[2]
+
+    # Direct regulation drives e2 -> 0 independently of e1
+    u1 = -b2 * (e[2] - e[1]) - b2 * d34 - c[1] * e[1] - alpha * sig(e[1], p) - beta * sig(e[1], q)
+    u2 = d24 - b3 * e[2] - e[0] - c[2] * e[2] - alpha * sig(e[2], p) - beta * sig(e[2], q)
+    u3 = -d23 + b4 * e[3] - c[3] * e[3] - alpha * sig(e[3], p) - beta * sig(e[3], q)
+    return np.array([u1, u2, u3])
+
+def adaptive_2022_control_and_rates(x_m, x_s, b_hat, acfg):
+    b1h, b2h, b3h, b4h = b_hat
+    p, q, k1, k2 = acfg["p"], acfg["q"], acfg["k1"], acfg["k2"]
+    c, delta, gamma = acfg["c"], acfg["delta"], acfg["gamma"]
+
+    e = x_s - x_m
+    phi1 = c[0] * e[0] + k1 * sig(e[0], p) + k2 * sat_q(e[0], q, delta)
+    alpha1 = phi1 / b1h
+    z2 = e[1] - alpha1
+
+    d_alpha1_de1 = (
+        c[0] + k1 * p * (abs(e[0]) ** (p - 1.0)) + k2 * sat_q_prime(e[0], q, delta)
+    ) / b1h
+    d_alpha1_db1 = -phi1 / (b1h * b1h)
+
+    d34 = x_s[2] * x_s[3] - x_m[2] * x_m[3]
+    d24 = x_s[1] * x_s[3] - x_m[1] * x_m[3]
+    d23 = x_s[1] * x_s[2] - x_m[1] * x_m[2]
+
+    # Projected parameter update laws
+    db1h = gamma[0] * (-e[0] * e[1] + z2 * d_alpha1_de1 * e[1])
+    if b1h <= acfg["b1_min"] and db1h < 0.0:
+        db1h = 0.0
+    db2h = gamma[1] * z2 * (e[2] - e[1] + d34)
+    db3h = gamma[2] * (e[2] ** 2)
+    db4h = -gamma[3] * (e[3] ** 2)
+
+    alpha1_dot_hat = d_alpha1_de1 * (-b1h * e[1]) + d_alpha1_db1 * db1h
+
+    u1 = (
+        b1h * e[0]
+        - b2h * (e[2] - e[1] + d34)
+        + alpha1_dot_hat
+        - c[1] * z2
+        - k1 * sig(z2, p)
+        - k2 * sat_q(z2, q, delta)
+    )
+    u2 = d24 - b3h * e[2] - e[0] - c[2] * e[2] - k1 * sig(e[2], p) - k2 * sat_q(e[2], q, delta)
+    u3 = -d23 + b4h * e[3] - c[3] * e[3] - k1 * sig(e[3], p) - k2 * sat_q(e[3], q, delta)
+
+    return np.array([u1, u2, u3]), np.array([db1h, db2h, db3h, db4h])
+
+# =============================================================================
+# 6. UNIFIED SIMULATION RUNNERS & METRICS
+# =============================================================================
+def compute_metrics(t, e_mat, u_mat, tol=CFG["tol_settle"]):
+    e_norm = np.linalg.norm(e_mat, axis=0)
+    u_sq = np.sum(u_mat * u_mat, axis=0)
+    u_max = float(np.max(np.abs(u_mat)))
+    E_u = float(np.trapezoid(u_sq, t))
+    ise = float(np.trapezoid(e_norm * e_norm, t))
+    # Last 2 seconds RMS/max for steady-state under disturbance, plus final value
+    tail_mask = t >= (t[-1] - 2.0)
+    final_err = float(np.max(e_norm[tail_mask])) if np.any(tail_mask) else float(e_norm[-1])
+    end_err = float(e_norm[-1])
+
+    # Settling time: earliest time after which ||e(t)|| remains <= tol until T_sim
+    above = np.where(e_norm > tol)[0]
+    if len(above) == 0:
+        t_s = 0.0
+    elif above[-1] == len(t) - 1:
+        t_s = np.nan  # did not settle
+    else:
+        t_s = float(t[above[-1] + 1])
+
+    return {
+        "t": t,
+        "e_norm": e_norm,
+        "u": u_mat,
+        "t_s": t_s,
+        "u_max": u_max,
+        "E_u": E_u,
+        "ISE": ise,
+        "final_err": final_err,
+        "end_err": end_err,
+    }
+
+def run_proposed(
+    x0_m=X0_MASTER,
+    x0_s=X0_SLAVE,
+    b_master=B_NOM,
+    b_slave=B_NOM,
+    b_ctrl=B_NOM,
+    p=CFG["p"],
+    q=CFG["q"],
+    alpha=CFG["alpha"],
+    beta=CFG["beta"],
+    c=CFG["c"],
+    delta=CFG["delta"],
+    kd=np.zeros(3),
+    dist_mode="none",
+    u_sat=None,
+    T_sim=CFG["T_sim"],
+    unaugmented=False,
+):
+    d_fn, _ = make_disturbance(dist_mode)
+
+    def rhs(t, y):
+        xm, xs = y[:4], y[4:]
+        if unaugmented:
+            u = unaugmented_control(xm, xs, b_ctrl, p=p, q=q, alpha=alpha, beta=beta, c=c)
+        else:
+            u = proposed_control(xm, xs, b_ctrl, p, q, alpha, beta, c, delta, kd, u_sat=u_sat)
+        dxm = lu_rhs(xm, b_master)
+        dxs = lu_rhs(xs, b_slave)
+        d = d_fn(t)
+        dxs[1:] += u + d
+        return np.concatenate([dxm, dxs])
+
+    sol = solve_ivp(
+        rhs,
+        (0.0, T_sim),
+        np.concatenate([x0_m, x0_s]),
+        method="RK45",
+        rtol=CFG["rtol"],
+        atol=CFG["atol"],
+        max_step=0.02,
+    )
+    t = sol.t
+    xm = sol.y[:4]
+    xs = sol.y[4:]
+    e_mat = xs - xm
+    u_mat = np.zeros((3, len(t)))
+    for k in range(len(t)):
+        if unaugmented:
+            u_mat[:, k] = unaugmented_control(xm[:, k], xs[:, k], b_ctrl, p=p, q=q, alpha=alpha, beta=beta, c=c)
+        else:
+            u_mat[:, k] = proposed_control(xm[:, k], xs[:, k], b_ctrl, p, q, alpha, beta, c, delta, kd, u_sat=u_sat)
+    return compute_metrics(t, e_mat, u_mat)
+
+def run_adaptive_2022(
+    x0_m=X0_MASTER,
+    x0_s=X0_SLAVE,
+    b_master=B_NOM,
+    b_slave=B_NOM,
+    dist_mode="none",
+    acfg=ADAPT_CFG,
+    T_sim=CFG["T_sim"],
+):
+    d_fn, _ = make_disturbance(dist_mode)
+
+    def rhs(t, y):
+        xm, xs, bh = y[:4], y[4:8], y[8:12]
+        u, dbh = adaptive_2022_control_and_rates(xm, xs, bh, acfg)
+        dxm = lu_rhs(xm, b_master)
+        dxs = lu_rhs(xs, b_slave)
+        d = d_fn(t)
+        dxs[1:] += u + d
+        return np.concatenate([dxm, dxs, dbh])
+
+    sol = solve_ivp(
+        rhs,
+        (0.0, T_sim),
+        np.concatenate([x0_m, x0_s, acfg["b_hat0"]]),
+        method="RK45",
+        rtol=CFG["rtol"],
+        atol=CFG["atol"],
+        max_step=0.02,
+    )
+    t = sol.t
+    xm, xs, bh = sol.y[:4], sol.y[4:8], sol.y[8:12]
+    e_mat = xs - xm
+    u_mat = np.zeros((3, len(t)))
+    for k in range(len(t)):
+        u_mat[:, k], _ = adaptive_2022_control_and_rates(xm[:, k], xs[:, k], bh[:, k], acfg)
+    res = compute_metrics(t, e_mat, u_mat)
+    res["b_hat"] = bh
+    return res
+
+# =============================================================================
+# 7. SECOND BENCHMARK PLANT: 4D HYPERCHAOTIC CHEN SYSTEM
+# =============================================================================
+def run_chen_generality():
+    a = np.array([35.0, 7.0, 12.0, 3.0, 0.5])
+    a1, a2, a3, a4, a5 = a
+    p, q, alpha, beta, c, delta = (
+        CFG["p"], CFG["q"], CFG["alpha"], CFG["beta"], CFG["c"], CFG["delta"]
+    )
+    y0_m = np.array([1.0, 2.0, 3.0, 4.0])
+    y0_s = np.array([2.0, -1.0, 4.0, 1.0])
+
+    def chen_rhs(y):
+        return np.array([
+            a1 * (y[1] - y[0]) + y[3],
+            a2 * y[0] - y[0] * y[2] + a3 * y[1],
+            y[0] * y[1] - a4 * y[2],
+            y[1] * y[2] + a5 * y[3],
+        ])
+
+    def chen_ctrl(ym, ys):
+        e = ys - ym
+        e1, e2, e3, e4 = e
+        alpha_c = ((a1 - c[0]) * e1 - alpha * sig(e1, p) - beta * psi_q(e1, q, delta)) / a1
+        z2 = e2 - alpha_c
+        de1 = a1 * (e2 - e1) + e4
+        d_alpha_c = (
+            (a1 - c[0])
+            - alpha * p * (abs(e1) ** (p - 1.0))
+            - beta * psi_q_prime(e1, q, delta)
+        ) / a1 * de1
+
+        d13 = ys[0] * ys[2] - ym[0] * ym[2]
+        d12 = ys[0] * ys[1] - ym[0] * ym[1]
+        d23 = ys[1] * ys[2] - ym[1] * ym[2]
+
+        u1 = -a1 * e1 - a2 * e1 - a3 * e2 + d13 + d_alpha_c - c[1] * z2 - alpha * sig(z2, p) - beta * sig(z2, q)
+        u2 = -d12 + a4 * e3 - c[2] * e3 - alpha * sig(e3, p) - beta * sig(e3, q)
+        u3 = -d23 - a5 * e4 - e1 - c[3] * e4 - alpha * sig(e4, p) - beta * sig(e4, q)
+        return np.array([u1, u2, u3])
+
+    def rhs(t, state):
+        ym, ys = state[:4], state[4:]
+        u = chen_ctrl(ym, ys)
+        dym = chen_rhs(ym)
+        dys = chen_rhs(ys)
+        dys[1:] += u
+        return np.concatenate([dym, dys])
+
+    sol = solve_ivp(
+        rhs,
+        (0.0, CFG["T_sim"]),
+        np.concatenate([y0_m, y0_s]),
+        method="RK45",
+        rtol=CFG["rtol"],
+        atol=CFG["atol"],
+        max_step=0.02,
+    )
+    t = sol.t
+    ym, ys = sol.y[:4], sol.y[4:]
+    u_mat = np.column_stack([chen_ctrl(ym[:, k], ys[:, k]) for k in range(len(t))])
+    return compute_metrics(t, ys - ym, u_mat)
+
+# =============================================================================
+# 8. EXECUTE ALL EXPERIMENTS, SAVE FIGURES, AND WRITE sim_results.tex
+# =============================================================================
+def fmt_err(val):
+    if val < 1e-10:
+        return r"$<10^{-10}$"
+    exp = int(np.floor(np.log10(val)))
+    mant = val / (10.0 ** exp)
+    return rf"${mant:.2f}\times 10^{{{exp}}}$"
+
+def fmt_num(val, dec=2):
+    if np.isnan(val):
+        return "Stalled"
+    if abs(val) >= 1e5:
+        exp = int(np.floor(np.log10(abs(val))))
+        mant = val / (10.0 ** exp)
+        return rf"${mant:.2f}\times 10^{{{exp}}}$"
+    return f"{val:,.{dec}f}"
+
+def main():
+    macros = {}
+    t_max, t_pfts = theoretical_bounds(CFG["p"], CFG["q"], CFG["alpha"], CFG["beta"])
+    macros["TMaxVal"] = f"{t_max:.3f}"
+    macros["TPFTSVal"] = f"{t_pfts:.3f}"
+
+    # --- Exp 1: Hyperchaotic Verification ---
+    print("1/8 Computing Wolf QR Lyapunov spectrum...")
+    t_le, le_hist, le_final, d_ky, traj = compute_lyapunov_spectrum()
+    macros["LEone"] = f"{le_final[0]:.3f}"
+    macros["LEtwo"] = f"{le_final[1]:.3f}"
+    macros["LEthree"] = f"{le_final[2]:.3f}"
+    macros["LEfour"] = f"{le_final[3]:.3f}"
+    macros["LEsum"] = f"{np.sum(le_final):.3f}"
+    macros["DKY"] = f"{d_ky:.3f}"
+
+    fig = plt.figure(figsize=(10.5, 4.0))
+    ax1 = fig.add_subplot(1, 2, 1, projection="3d")
+    ax1.plot(traj[:, 0], traj[:, 1], traj[:, 2], lw=0.45, color="#1f77b4")
+    ax1.set_xlabel("$x_1$")
+    ax1.set_ylabel("$x_2$")
+    ax1.set_zlabel("$x_3$")
+    ax1.set_title("(a) 3D Projection of 4D Hyperchaotic Lü Attractor")
+
+    ax2 = fig.add_subplot(1, 2, 2)
+    labels = [rf"$\lambda_{i+1} = {le_final[i]:.3f}$" for i in range(4)]
+    for i in range(4):
+        ax2.plot(t_le, le_hist[:, i], label=labels[i])
+    ax2.axhline(0.0, color="k", ls="--", lw=0.8)
+    ax2.set_xlabel("Time (s)")
+    ax2.set_ylabel("Lyapunov Exponents")
+    ax2.set_title(rf"(b) Lyapunov Spectrum ($\sum \lambda_i = {np.sum(le_final):.2f}$)")
+    ax2.legend(loc="right")
+    fig.savefig("figures/fig1_hyperchaos.pdf")
+    plt.close(fig)
+
+    # --- Exp 2: Under-actuation resolution & Parameter Sweep ---
+    print("2/8 Running parameter sweep...")
+    res_unaug = run_proposed(p=1.5, q=0.5, alpha=1.0, beta=1.0, c=np.ones(4), unaugmented=True)
+    res_nom = run_proposed()
+
+    fig, ax = plt.subplots(figsize=(6.5, 3.8))
+    ax.semilogy(res_unaug["t"], np.maximum(res_unaug["e_norm"], 1e-16), "r--",
+                label=f"Unaugmented Lyapunov (Stalled: {res_unaug['end_err']:.2e})")
+    ax.semilogy(res_nom["t"], np.maximum(res_nom["e_norm"], 1e-16), "b-",
+                label=f"Proposed Backstepping-Augmented ($t_s = {res_nom['t_s']:.3f}$ s)")
+    ax.axhline(CFG["tol_settle"], color="k", ls=":", label=r"Tolerance $\epsilon = 10^{-3}$")
+    ax.set_ylim(1e-15, 20)
+    ax.set_xlabel("Time (s)")
+    ax.set_ylabel(r"Error Norm $\|e(t)\|_2$")
+    ax.set_title("Elimination of the Under-Actuation Error Floor")
+    ax.legend()
+    fig.savefig("figures/fig2_underactuation_resolution.pdf")
+    plt.close(fig)
+
+    sweep_specs = [
+        ("SwUnaug", "Unaugmented Baseline", 1.5, 0.50, 1.0, True),
+        ("SwLow", "Low Gains", 1.2, 0.70, 1.0, False),
+        ("SwMod", "Moderate Gains", 1.2, 0.70, 3.0, False),
+        ("SwCal", "Calibrated Nominal", 1.2, 0.70, 5.0, False),
+        ("SwHiMod", "High-Moderate Gains", 1.2, 0.70, 6.0, False),
+        ("SwHigh", "High Gains", 1.2, 0.70, 12.0, False),
+        ("SwHighP", "High Exponent ($p=2.0$)", 2.0, 0.70, 5.0, False),
+        ("SwStiffQ", "Stiff Exponent ($q=0.40$)", 1.2, 0.40, 5.0, False),
+    ]
+    sweep_res = {}
+    for key, _, pv, qv, gv, unaug in sweep_specs:
+        r = res_unaug if unaug else (res_nom if (pv == 1.2 and qv == 0.70 and gv == 5.0) else
+            run_proposed(p=pv, q=qv, alpha=gv, beta=gv))
+        sweep_res[key] = r
+        macros[f"{key}Ts"] = ">10 (Stalled)" if np.isnan(r["t_s"]) else f"{r['t_s']:.3f}"
+        macros[f"{key}Umax"] = fmt_num(r["u_max"], 2)
+        macros[f"{key}Eu"] = fmt_num(r["E_u"], 2)
+        macros[f"{key}Err"] = fmt_err(r["end_err"])
+
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.8))
+    for gv in [1.0, 3.0, 5.0, 6.0, 12.0]:
+        r = run_proposed(p=1.2, q=0.70, alpha=gv, beta=gv)
+        axes[0].semilogy(r["t"], np.maximum(r["e_norm"], 1e-16),
+                         label=rf"$\alpha=\beta={gv:.0f}$ ($t_s={r['t_s']:.3f}$ s)")
+    axes[0].axhline(1e-3, color="k", ls=":")
+    axes[0].set_ylim(1e-15, 20)
+    axes[0].set_xlim(0, 4.0)
+    axes[0].set_xlabel("Time (s)")
+    axes[0].set_ylabel(r"$\|e(t)\|_2$")
+    axes[0].set_title("(a) Gain Sweep ($p=1.2, q=0.70$)")
+    axes[0].legend()
+
+    for qv in [0.40, 0.60, 0.70, 0.90]:
+        r = run_proposed(p=1.2, q=qv, alpha=5.0, beta=5.0)
+        lbl = f"$q={qv:.2f}$ ($t_s={r['t_s']:.3f}$ s)" if not np.isnan(r["t_s"]) else f"$q={qv:.2f}$ (Stalled)"
+        axes[1].semilogy(r["t"], np.maximum(r["e_norm"], 1e-16), label=lbl)
+    axes[1].axhline(1e-3, color="k", ls=":")
+    axes[1].set_ylim(1e-15, 20)
+    axes[1].set_xlim(0, 4.0)
+    axes[1].set_xlabel("Time (s)")
+    axes[1].set_ylabel(r"$\|e(t)\|_2$")
+    axes[1].set_title(r"(b) Near-Origin Exponent $q$ Sweep ($\alpha=\beta=5.0$)")
+    axes[1].legend()
+    fig.savefig("figures/fig3_parameter_sweep.pdf")
+    plt.close(fig)
+
+    # --- Exp 3: Wide Initial-Condition Invariance + Actuator Saturation ---
+    print("3/8 Running wide IC invariance (0.32 to 1e6) & actuator saturation...")
+    dir_vec = (X0_SLAVE - X0_MASTER) / np.linalg.norm(X0_SLAVE - X0_MASTER)
+    ic_specs = [
+        ("ICone", "IC 1: Small Offset", np.array([1.1, 1.8, 3.2, 3.9])),
+        ("ICtwo", "IC 2: Moderate Offset", X0_SLAVE),
+        ("ICthree", "IC 3: Large Offset", np.array([6.0, -3.0, 8.0, -2.0])),
+        ("ICfour", "IC 4: Extreme Offset", np.array([11.0, -8.0, 13.0, -10.0])),
+        ("ICfive", "IC 5: Very Large Offset", X0_MASTER + 1e3 * dir_vec),
+        ("ICsix", "IC 6: Ultra-Large Offset", X0_MASTER + 1e6 * dir_vec),
+    ]
+    fig, ax = plt.subplots(figsize=(7.0, 4.0))
+    for key, label, xs0 in ic_specs:
+        e0_norm = np.linalg.norm(xs0 - X0_MASTER)
+        r = run_proposed(x0_s=xs0, T_sim=5.0)
+        macros[f"{key}Norm"] = fmt_num(e0_norm, 2)
+        macros[f"{key}Ts"] = f"{r['t_s']:.3f}"
+        macros[f"{key}Umax"] = fmt_num(r["u_max"], 2)
+        macros[f"{key}Eu"] = fmt_num(r["E_u"], 2)
+        ax.semilogy(r["t"], np.maximum(r["e_norm"], 1e-16),
+                    label=f"{label.split(':')[0]} ($\\|e(0)\\|_2={e0_norm:.2g}$, $t_s={r['t_s']:.3f}$ s)")
+
+    ax.axvline(t_max, color="r", ls="--", label=rf"Theorem 1 Bound $T_{{\max}} = {t_max:.3f}$ s")
+    ax.axvline(t_pfts, color="m", ls="-.", label=rf"PFTS Bound $T_{{\max}}^{{\mathrm{{PFTS}}}} = {t_pfts:.3f}$ s")
+    ax.axhline(1e-3, color="k", ls=":")
+    ax.set_xlim(0, 3.0)
+    ax.set_ylim(1e-14, 5e6)
+    ax.set_xlabel("Time (s)")
+    ax.set_ylabel(r"Error Norm $\|e(t)\|_2$")
+    ax.set_title(r"Fixed-Time Invariance Across $\|e(0)\|_2 \in [0.32, 10^6]$")
+    ax.legend(loc="upper right", fontsize=7.8)
+    fig.savefig("figures/fig4_wide_ic_invariance.pdf")
+    plt.close(fig)
+
+    # Actuator saturation test on Moderate IC (|u_i| <= 150 and |u_i| <= 300)
+    r_sat150 = run_proposed(u_sat=150.0)
+    r_sat300 = run_proposed(u_sat=300.0)
+    macros["SatOneTs"] = f"{r_sat150['t_s']:.3f}"
+    macros["SatOneEu"] = fmt_num(r_sat150["E_u"], 2)
+    macros["SatTwoTs"] = f"{r_sat300['t_s']:.3f}"
+    macros["SatTwoEu"] = fmt_num(r_sat300["E_u"], 2)
+
+    # --- Exp 4: Disturbance Rejection (Proposed kd=0, kd=Di, and Wang & Ai 2022) ---
+    print("4/8 Running disturbance-rejection benchmarks...")
+    dist_specs = [
+        ("Dnom", "none", 0.0, "Nominal ($d=0$)"),
+        ("Done", "dc", 1.0, r"D1: DC Bias ($d_i=1.0$)"),
+        ("Dtwo", "harmonic", 2.0, r"D2: Harmonic ($2\sin(3t)$)"),
+        ("Dthree", "stochastic", 1.7, r"D3: Stochastic ($D_i=1.7$)"),
+    ]
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.8))
+    for key, mode, Di, lbl in dist_specs:
+        r0 = run_proposed(dist_mode=mode, kd=np.zeros(3))
+        rd = run_proposed(dist_mode=mode, kd=np.full(3, Di))
+        ra = run_adaptive_2022(dist_mode=mode)
+        macros[f"{key}PropZeroErr"] = fmt_err(r0["final_err"])
+        macros[f"{key}PropZeroEu"] = fmt_num(r0["E_u"], 1)
+        macros[f"{key}PropKdErr"] = fmt_err(rd["final_err"])
+        macros[f"{key}PropKdEu"] = fmt_num(rd["E_u"], 1)
+        macros[f"{key}AdaptErr"] = fmt_err(ra["final_err"])
+        macros[f"{key}AdaptEu"] = fmt_num(ra["E_u"], 1)
+
+        axes[0].semilogy(r0["t"], np.maximum(r0["e_norm"], 1e-16), label=lbl)
+        axes[1].semilogy(rd["t"], np.maximum(rd["e_norm"], 1e-16), label=lbl)
+
+    for ax, title in zip(axes, [r"(a) Proposed ($k_{di}=0$): PFTS Boundary Layer",
+                                r"(b) Proposed ($k_{di}=D_i$): Smooth Rejection"]):
+        ax.axhline(1e-3, color="k", ls=":")
+        ax.set_ylim(1e-14, 20)
+        ax.set_xlabel("Time (s)")
+        ax.set_ylabel(r"$\|e(t)\|_2$")
+        ax.set_title(title)
+        ax.legend(fontsize=8)
+    fig.savefig("figures/fig5_disturbance_rejection.pdf")
+    plt.close(fig)
+
+    # --- Exp 5: Parameter Perturbation (Matched vs. True Slave-Only Mismatch) ---
+    print("5/8 Running matched vs. slave-only parameter mismatch tests...")
+    mm_specs = [
+        ("MMnom", "Nominal", B_NOM),
+        ("MMplus", "+15% Mismatch", B_NOM * 1.15),
+        ("MMminus", "-15% Mismatch", B_NOM * 0.85),
+        ("MMasym", "Asymmetric", np.array([5.50, 40.00, 12.00, 3.50])),
+    ]
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.8))
+    for key, lbl, b_pert in mm_specs:
+        # (a) Matched plant variation
+        rm = run_proposed(b_master=b_pert, b_slave=b_pert, b_ctrl=b_pert)
+        # (b) True slave-only mismatch (controller uses B_NOM)
+        rs_prop = run_proposed(b_master=B_NOM, b_slave=b_pert, b_ctrl=B_NOM)
+        rs_adap = run_adaptive_2022(b_master=B_NOM, b_slave=b_pert)
+        macros[f"{key}MatchTs"] = f"{rm['t_s']:.3f}"
+        macros[f"{key}MatchEu"] = fmt_num(rm["E_u"], 1)
+        macros[f"{key}SlavePropErr"] = fmt_err(rs_prop["final_err"])
+        macros[f"{key}SlaveAdapErr"] = fmt_err(rs_adap["final_err"])
+
+        axes[0].semilogy(rm["t"], np.maximum(rm["e_norm"], 1e-16), label=f"{lbl} ($t_s={rm['t_s']:.3f}$ s)")
+        axes[1].semilogy(rs_prop["t"], np.maximum(rs_prop["e_norm"], 1e-16), label=f"Proposed: {lbl}")
+
+    axes[0].axhline(1e-3, color="k", ls=":")
+    axes[0].set_ylim(1e-14, 20)
+    axes[0].set_xlim(0, 4.0)
+    axes[0].set_xlabel("Time (s)")
+    axes[0].set_ylabel(r"$\|e(t)\|_2$")
+    axes[0].set_title("(a) Matched Plant Variation ($b_{\\mathrm{ctrl}}=b'$)")
+    axes[0].legend(fontsize=8)
+
+    axes[1].axhline(1e-3, color="k", ls=":")
+    axes[1].set_ylim(1e-6, 50)
+    axes[1].set_xlabel("Time (s)")
+    axes[1].set_ylabel(r"$\|e(t)\|_2$")
+    axes[1].set_title("(b) True Slave-Only Mismatch (Non-Adaptive PFTS Residual)")
+    axes[1].legend(fontsize=8)
+    fig.savefig("figures/fig6_parameter_mismatch.pdf")
+    plt.close(fig)
+
+    # --- Exp 6: Fair Comparative Benchmark + 50-Trial Monte Carlo ---
+    print("6/8 Running nominal benchmark and 50-trial Monte Carlo...")
+    r_prop_b = res_nom
+    r_adap_b = run_adaptive_2022()
+
+    ts_diff_pct = (r_adap_b["t_s"] - r_prop_b["t_s"]) / r_adap_b["t_s"] * 100.0
+    umax_diff_pct = (r_adap_b["u_max"] - r_prop_b["u_max"]) / r_adap_b["u_max"] * 100.0
+    eu_diff_pct = (r_prop_b["E_u"] - r_adap_b["E_u"]) / r_prop_b["E_u"] * 100.0
+    ise_diff_pct = (r_adap_b["ISE"] - r_prop_b["ISE"]) / r_adap_b["ISE"] * 100.0
+
+    macros["BenchPropTs"] = f"{r_prop_b['t_s']:.3f}"
+    macros["BenchAdapTs"] = f"{r_adap_b['t_s']:.3f}"
+    macros["BenchTsPct"] = f"{abs(ts_diff_pct):.1f}"
+    macros["BenchPropUmax"] = fmt_num(r_prop_b["u_max"], 2)
+    macros["BenchAdapUmax"] = fmt_num(r_adap_b["u_max"], 2)
+    macros["BenchUmaxPct"] = f"{abs(umax_diff_pct):.1f}"
+    macros["BenchPropEu"] = fmt_num(r_prop_b["E_u"], 2)
+    macros["BenchAdapEu"] = fmt_num(r_adap_b["E_u"], 2)
+    macros["BenchEuPct"] = f"{abs(eu_diff_pct):.1f}"
+    macros["BenchPropISE"] = f"{r_prop_b['ISE']:.4f}"
+    macros["BenchAdapISE"] = f"{r_adap_b['ISE']:.4f}"
+    macros["BenchISEPct"] = f"{abs(ise_diff_pct):.2f}"
+
+    rng = np.random.default_rng(2026)
+    mc_prop_ts, mc_adap_ts = [], []
+    mc_prop_eu, mc_adap_eu = [], []
+    for _ in range(50):
+        e0 = rng.uniform(-10.0, 10.0, size=4)
+        xs0 = X0_MASTER + e0
+        rp = run_proposed(x0_s=xs0, T_sim=5.0)
+        ra = run_adaptive_2022(x0_s=xs0, T_sim=5.0)
+        mc_prop_ts.append(rp["t_s"])
+        mc_adap_ts.append(ra["t_s"])
+        mc_prop_eu.append(rp["E_u"])
+        mc_adap_eu.append(ra["E_u"])
+
+    macros["MCPropTs"] = rf"${np.mean(mc_prop_ts):.3f} \pm {np.std(mc_prop_ts):.3f}$"
+    macros["MCAdapTs"] = rf"${np.mean(mc_adap_ts):.3f} \pm {np.std(mc_adap_ts):.3f}$"
+    macros["MCPropEu"] = rf"${np.mean(mc_prop_eu):,.1f} \pm {np.std(mc_prop_eu):,.1f}$"
+    macros["MCAdapEu"] = rf"${np.mean(mc_adap_eu):,.1f} \pm {np.std(mc_adap_eu):,.1f}$"
+
+    # Fig 7: Error & Cumulative Energy Benchmark
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.8))
+    axes[0].semilogy(r_prop_b["t"], np.maximum(r_prop_b["e_norm"], 1e-16), "b-",
+                     label=f"Proposed ($t_s={r_prop_b['t_s']:.3f}$ s)")
+    axes[0].semilogy(r_adap_b["t"], np.maximum(r_adap_b["e_norm"], 1e-16), "r--",
+                     label=f"Wang & Ai 2022 ($t_s={r_adap_b['t_s']:.3f}$ s)")
+    axes[0].axhline(1e-3, color="k", ls=":")
+    axes[0].set_ylim(1e-15, 20)
+    axes[0].set_xlim(0, 4.0)
+    axes[0].set_xlabel("Time (s)")
+    axes[0].set_ylabel(r"$\|e(t)\|_2$")
+    axes[0].set_title("(a) Synchronization Error Convergence")
+    axes[0].legend()
+
+    cum_p = np.cumsum(np.r_[0.0, 0.5 * (np.sum(r_prop_b["u"][:, :-1]**2, 0) + np.sum(r_prop_b["u"][:, 1:]**2, 0)) * np.diff(r_prop_b["t"])])
+    cum_a = np.cumsum(np.r_[0.0, 0.5 * (np.sum(r_adap_b["u"][:, :-1]**2, 0) + np.sum(r_adap_b["u"][:, 1:]**2, 0)) * np.diff(r_adap_b["t"])])
+    axes[1].plot(r_prop_b["t"], cum_p, "b-", label=f"Proposed ($E_u={r_prop_b['E_u']:,.1f}$)")
+    axes[1].plot(r_adap_b["t"], cum_a, "r--", label=f"Wang & Ai 2022 ($E_u={r_adap_b['E_u']:,.1f}$)")
+    axes[1].set_xlabel("Time (s)")
+    axes[1].set_ylabel(r"Cumulative Energy $\int_0^t \|u(\tau)\|_2^2\,d\tau$")
+    axes[1].set_title("(b) Cumulative Control Energy")
+    axes[1].legend()
+    fig.savefig("figures/fig7_benchmark_comparison.pdf")
+    plt.close(fig)
+
+    # Fig 8: Control Inputs u1, u2, u3
+    fig, axes = plt.subplots(3, 1, figsize=(7.0, 5.5), sharex=True)
+    for i in range(3):
+        axes[i].plot(r_prop_b["t"], r_prop_b["u"][i], "b-", label="Proposed Controller")
+        axes[i].plot(r_adap_b["t"], r_adap_b["u"][i], "r--", label="Wang & Ai (2022)")
+        axes[i].set_ylabel(f"$u_{i+1}(t)$")
+        axes[i].set_xlim(0, 2.5)
+    axes[0].legend(loc="upper right")
+    axes[0].set_title("Control Input Profiles $u_1(t), u_2(t), u_3(t)$")
+    axes[2].set_xlabel("Time (s)")
+    fig.savefig("figures/fig8_control_inputs.pdf")
+    plt.close(fig)
+
+    # Fig 9: Adaptive Parameter Estimates (Persistent Excitation)
+    fig, axes = plt.subplots(2, 2, figsize=(8.5, 5.2), sharex=True)
+    for idx, ax in enumerate(axes.ravel()):
+        ax.plot(r_adap_b["t"], r_adap_b["b_hat"][idx], "g-", label=rf"Estimate $\hat{{b}}_{idx+1}(t)$")
+        ax.axhline(B_NOM[idx], color="k", ls="--", label=rf"Nominal $b_{idx+1}={B_NOM[idx]:.1f}$")
+        ax.set_title(rf"Parameter Estimate $\hat{{b}}_{idx+1}(t)$")
+        ax.legend(fontsize=8)
+    axes[1, 0].set_xlabel("Time (s)")
+    axes[1, 1].set_xlabel("Time (s)")
+    fig.savefig("figures/fig9_adaptive_estimates.pdf")
+    plt.close(fig)
+    macros["BOneHatEnd"] = f"{r_adap_b['b_hat'][0, -1]:.2f}"
+
+    # --- Exp 7: 4D Hyperchaotic Chen Generality Verification ---
+    print("7/8 Running 4D hyperchaotic Chen generality test...")
+    r_chen = run_chen_generality()
+    macros["ChenTs"] = f"{r_chen['t_s']:.3f}"
+    macros["ChenUmax"] = fmt_num(r_chen["u_max"], 2)
+    macros["ChenEu"] = fmt_num(r_chen["E_u"], 2)
+    macros["ChenErr"] = fmt_err(r_chen["end_err"])
+
+    fig, ax = plt.subplots(figsize=(6.5, 3.8))
+    ax.semilogy(r_chen["t"], np.maximum(r_chen["e_norm"], 1e-16), "b-",
+                label=f"4D Hyperchaotic Chen ($t_s={r_chen['t_s']:.3f}$ s)")
+    ax.axvline(t_max, color="r", ls="--", label=rf"Theorem 1 Bound $T_{{\max}}={t_max:.3f}$ s")
+    ax.axhline(1e-3, color="k", ls=":")
+    ax.set_xlim(0, 3.0)
+    ax.set_ylim(1e-15, 20)
+    ax.set_xlabel("Time (s)")
+    ax.set_ylabel(r"Error Norm $\|\tilde{e}(t)\|_2$")
+    ax.set_title("Generality Verification: 4D Hyperchaotic Chen System")
+    ax.legend()
+    fig.savefig("figures/fig10_chen_generality.pdf")
+    plt.close(fig)
+
+    # --- Write sim_results.tex ---
+    print("8/8 Writing sim_results.tex...")
+    with open("sim_results.tex", "w", encoding="utf-8") as f:
+        f.write("% Auto-generated by run_simulations.py — DO NOT EDIT MANUALLY\n")
+        for k, v in macros.items():
+            f.write(f"\\newcommand{{\\{k}}}{{{v}}}\n")
+    print("Done! All 10 PDF figures and sim_results.tex generated successfully.")
+
+if __name__ == "__main__":
+    main()
